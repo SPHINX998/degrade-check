@@ -5,18 +5,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/SPHINX998/degrade-check/internal/pkg/claude"
-	"github.com/SPHINX998/degrade-check/internal/pkg/openai"
 )
 
 // The endpoint a group test sends a model to: what a customer of that model
@@ -25,6 +27,7 @@ const (
 	EndpointMessages  = "messages"
 	EndpointResponses = "responses"
 	EndpointChat      = "chat"
+	EndpointGemini    = "gemini"
 )
 
 const (
@@ -64,23 +67,110 @@ type probeAnswer struct {
 	Status        int
 	Error         string
 	Text          string
+	HasReasoning  bool
 	ResponseModel string
 	Tokens        TestTokens
 	Latency       time.Duration
 	// TTFB is the time to the first decoded stream event; zero when the
 	// request never produced one.
 	TTFB time.Duration
+	// Write1h are the cache writes the upstream reported at the one-hour
+	// price (Claude's cache_creation.ephemeral_1h_input_tokens), part of
+	// Tokens.CacheWrite.
+	Write1h int64
+	// ResponseID is the message id a Claude answer started with: one
+	// Anthropic minted at the request, or one a relay made up (message_ids.go).
+	ResponseID string
+	// Endpoint is the wire protocol that produced this answer (e.g. "gemini"
+	// after auto-fallback from "chat").
+	Endpoint string
 }
 
 // prober sends the test requests of one key.
 type prober struct {
-	observe   func(*http.Request, *http.Response, error)
-	doer      Doer
-	base      string
-	key       string
-	timeout   time.Duration
-	maxTokens int
-	headers   map[string]string
+	observe           func(*http.Request, *http.Response, error)
+	doer              Doer
+	base              string
+	key               string
+	timeout           time.Duration
+	maxTokens         int
+	headers           map[string]string
+	geminiNative      *atomic.Bool
+	omitStreamOptions bool
+}
+
+// geminiModel reports whether model is a Gemini model that may require the
+// native /v1beta/models/{model}:streamGenerateContent endpoint.
+func geminiModel(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	lower = strings.TrimPrefix(lower, "models/")
+	return strings.HasPrefix(lower, "gemini")
+}
+
+// shouldFallbackGeminiNative reports whether a /v1/chat/completions failure
+// for a Gemini model indicates that the upstream only exposes native Gemini
+// /v1beta/models/... routes (never triggered by balance, auth, 5xx or
+// model_not_found errors).
+func shouldFallbackGeminiNative(model string, answer probeAnswer) bool {
+	if !geminiModel(model) || probeBalanceRefusal(answer.Error) {
+		return false
+	}
+	if unsupportedModelError(answer.Error) {
+		return false
+	}
+	lower := strings.ToLower(answer.Error)
+	if strings.Contains(lower, "no available") || strings.Contains(lower, "无可用") {
+		return false
+	}
+	switch answer.Status {
+	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		return true
+	case http.StatusBadRequest:
+		for _, signal := range []string{
+			"contents is required",
+			"contents required",
+			"expected contents",
+			"at 'contents'",
+			"field 'contents'",
+			"missing required field",
+			"unknown name \"messages\"",
+			"unknown field \"messages\"",
+			"cannot find field \"messages\"",
+			"invalid json payload",
+			"unsupported endpoint",
+			"generatecontent",
+		} {
+			if strings.Contains(lower, signal) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p prober) effectiveEndpoint(endpoint, model string) string {
+	if endpoint == EndpointChat && geminiModel(model) && p.geminiNative != nil && p.geminiNative.Load() {
+		return EndpointGemini
+	}
+	return endpoint
+}
+
+func (p prober) askEndpoint(ctx context.Context, endpoint, model, prompt string) probeAnswer {
+	var answer probeAnswer
+	for try := 0; try <= probeResends; try++ {
+		if try > 0 {
+			select {
+			case <-ctx.Done():
+				return answer
+			case <-time.After(probeResendPause):
+			}
+		}
+		answer = p.once(ctx, endpoint, model, []probeTurn{{Role: "user", Text: prompt}}, "")
+		if answer.Status != 0 || ctx.Err() != nil {
+			break
+		}
+	}
+	return answer
 }
 
 // endpointFor sends Claude models to messages, GPT models to responses and
@@ -101,7 +191,7 @@ func endpointFor(model string) string {
 // embeddings and the like.
 func untestable(model string) bool {
 	lower := strings.ToLower(model)
-	for _, part := range []string{"image", "dall-e", "sora", "video", "veo", "seedance", "imagen", "banana", "imagine", "embedding", "tts", "whisper", "audio", "realtime", "moderation", "rerank"} {
+	for _, part := range []string{"image", "dall-e", "sora", "video", "veo", "seedance", "seendance", "jimeng", "midjourney", "kling", "flux", "imagen", "banana", "imagine", "embedding", "tts", "whisper", "audio", "realtime", "moderation", "rerank"} {
 		if strings.Contains(lower, part) {
 			return true
 		}
@@ -110,20 +200,17 @@ func untestable(model string) bool {
 }
 
 // ask sends one prompt, again when the connection dropped before any answer.
+// For Gemini models, a chat-completions failure indicating a native-only
+// upstream triggers one fallback to /v1beta/models/{model}:streamGenerateContent
+// and remembers the native protocol for the rest of this prober's group.
 func (p prober) ask(ctx context.Context, endpoint, model, prompt string) probeAnswer {
-	var answer probeAnswer
-	for try := 0; try <= probeResends; try++ {
-		if try > 0 {
-			select {
-			case <-ctx.Done():
-				return answer
-			case <-time.After(probeResendPause):
-			}
+	target := p.effectiveEndpoint(endpoint, model)
+	answer := p.askEndpoint(ctx, target, model, prompt)
+	if target == EndpointChat && ctx.Err() == nil && shouldFallbackGeminiNative(model, answer) {
+		if p.geminiNative != nil {
+			p.geminiNative.Store(true)
 		}
-		answer = p.once(ctx, endpoint, model, []probeTurn{{Role: "user", Text: prompt}}, "")
-		if answer.Status != 0 || ctx.Err() != nil {
-			break
-		}
+		return p.askEndpoint(ctx, EndpointGemini, model, prompt)
 	}
 	return answer
 }
@@ -138,7 +225,30 @@ type probeTurn struct {
 // Claude request marks its last message for the cache, the responses request
 // carries cacheKey as its prompt cache key.
 func (p prober) converse(ctx context.Context, endpoint, model string, turns []probeTurn, cacheKey string) probeAnswer {
-	return p.once(ctx, endpoint, model, turns, cacheKey)
+	target := p.effectiveEndpoint(endpoint, model)
+	answer := p.once(ctx, target, model, turns, cacheKey)
+	if target == EndpointChat && ctx.Err() == nil && shouldFallbackGeminiNative(model, answer) {
+		if p.geminiNative != nil {
+			p.geminiNative.Store(true)
+		}
+		return p.once(ctx, EndpointGemini, model, turns, cacheKey)
+	}
+	return answer
+}
+
+func geminiContentsOf(turns []probeTurn) []map[string]any {
+	out := make([]map[string]any, 0, len(turns))
+	for _, turn := range turns {
+		role := "user"
+		if turn.Role == "assistant" {
+			role = "model"
+		}
+		out = append(out, map[string]any{
+			"role":  role,
+			"parts": []map[string]any{{"text": turn.Text}},
+		})
+	}
+	return out
 }
 
 func messagesOf(turns []probeTurn, cache bool) []map[string]any {
@@ -170,6 +280,7 @@ func (p prober) once(ctx context.Context, endpoint, model string, turns []probeT
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	started := time.Now()
+	answer.Endpoint = endpoint
 	defer func() { answer.Latency = time.Since(started) }()
 	var path string
 	var body map[string]any
@@ -181,7 +292,7 @@ func (p prober) once(ctx context.Context, endpoint, model string, turns []probeT
 			"messages": messagesOf(turns, cacheKey != ""),
 			"system": []map[string]any{{"type": "text", "text": claudeCodePrompt,
 				"cache_control": map[string]string{"type": "ephemeral"}}},
-			"metadata":    map[string]string{"user_id": claudeUserID()},
+			"metadata":    map[string]string{"user_id": claudeUserID(cacheKey)},
 			"max_tokens":  p.maxTokens,
 			"temperature": 1,
 			"stream":      true,
@@ -195,20 +306,43 @@ func (p prober) once(ctx context.Context, endpoint, model string, turns []probeT
 	case EndpointResponses:
 		path, body = "/v1/responses", map[string]any{
 			"model":        model,
-			"instructions": openai.DefaultInstructions,
+			"instructions": probeInstructions(model),
 			"input":        responsesInput(turns),
 			"stream":       true,
 		}
 		if cacheKey != "" {
 			body["prompt_cache_key"] = cacheKey
 		}
+	case EndpointGemini:
+		modelName := strings.TrimPrefix(strings.TrimSpace(model), "models/")
+		path = "/v1beta/models/" + url.PathEscape(modelName) + ":streamGenerateContent?alt=sse"
+		body = map[string]any{
+			"contents":         geminiContentsOf(turns),
+			"generationConfig": map[string]any{"maxOutputTokens": p.maxTokens},
+		}
+		headers = map[string]string{"x-goog-api-key": p.key}
+		if cacheKey != "" {
+			headers["X-Session-Id"] = cacheKey
+			headers["session_id"] = cacheKey
+		}
 	default:
 		path, body = "/v1/chat/completions", map[string]any{
-			"model":          model,
-			"messages":       messagesOf(turns, false),
-			"stream":         true,
-			"stream_options": map[string]any{"include_usage": true},
-			"max_tokens":     p.maxTokens,
+			"model":      model,
+			"messages":   messagesOf(turns, false),
+			"stream":     true,
+			"max_tokens": p.maxTokens,
+		}
+		if !p.omitStreamOptions {
+			body["stream_options"] = map[string]any{"include_usage": true}
+		}
+		if cacheKey != "" {
+			// Carry standard sticky-session HTTP headers (never non-standard JSON
+			// body fields that strict OpenAI-compat relays reject with HTTP 400) so
+			// multi-account Sub2API / vLLM-router upstreams pin all cache-check
+			// turns onto the same backend account/worker.
+			headers["X-Session-Id"] = cacheKey
+			headers["session_id"] = cacheKey
+			headers["conversation_id"] = cacheKey
 		}
 	}
 	raw, err := json.Marshal(body)
@@ -256,6 +390,8 @@ func (p prober) once(ctx context.Context, endpoint, model string, turns []probeT
 		read = readResponses
 	case EndpointChat:
 		read = readChat
+	case EndpointGemini:
+		read = readGemini
 	}
 	var text strings.Builder
 	firstEvent := true
@@ -284,6 +420,18 @@ func events(resp *http.Response, fn func(map[string]any)) error {
 		data, err := io.ReadAll(body)
 		if err != nil {
 			return err
+		}
+		trimmed := bytes.TrimSpace(data)
+		if bytes.HasPrefix(trimmed, []byte("[")) {
+			var docs []map[string]any
+			if json.Unmarshal(trimmed, &docs) == nil {
+				for _, doc := range docs {
+					if doc != nil {
+						fn(doc)
+					}
+				}
+				return nil
+			}
 		}
 		var doc map[string]any
 		if json.Unmarshal(data, &doc) != nil {
@@ -326,12 +474,22 @@ func readMessages(event map[string]any, text *strings.Builder, answer *probeAnsw
 		if v := count(u["cache_creation_input_tokens"]); v > 0 {
 			answer.Tokens.CacheWrite = v
 		}
+		if v := count(object(u["cache_creation"])["ephemeral_1h_input_tokens"]); v > 0 {
+			answer.Write1h = v
+		}
 	}
 	if event["__whole"] == true {
 		answer.ResponseModel = field(event, "model")
+		answer.ResponseID = field(event, "id")
 		for _, item := range list(event["content"]) {
-			if block := object(item); block["type"] == "text" {
+			block := object(item)
+			switch block["type"] {
+			case "text":
 				text.WriteString(field(block, "text"))
+			case "thinking":
+				if strings.TrimSpace(field(block, "thinking")) != "" {
+					answer.HasReasoning = true
+				}
 			}
 		}
 		usage(object(event["usage"]))
@@ -344,10 +502,17 @@ func readMessages(event map[string]any, text *strings.Builder, answer *probeAnsw
 	case "message_start":
 		message := object(event["message"])
 		answer.ResponseModel = field(message, "model")
+		answer.ResponseID = field(message, "id")
 		usage(object(message["usage"]))
 	case "content_block_delta":
-		if delta := object(event["delta"]); delta["type"] == "text_delta" {
+		delta := object(event["delta"])
+		switch delta["type"] {
+		case "text_delta":
 			text.WriteString(field(delta, "text"))
+		case "thinking_delta":
+			if strings.TrimSpace(field(delta, "thinking")) != "" {
+				answer.HasReasoning = true
+			}
 		}
 	case "message_delta":
 		usage(object(event["usage"]))
@@ -363,12 +528,32 @@ func readResponses(event map[string]any, text *strings.Builder, answer *probeAns
 		}
 		answer.ResponseModel = firstNonEmpty(field(response, "model"), answer.ResponseModel)
 		if u := object(response["usage"]); u != nil {
-			cached := count(object(u["input_tokens_details"])["cached_tokens"])
-			answer.Tokens = TestTokens{Input: count(u["input_tokens"]) - cached, Output: count(u["output_tokens"]), CacheRead: cached}
+			prompt := count(u["input_tokens"])
+			if prompt == 0 {
+				prompt = count(u["prompt_tokens"])
+			}
+			completion := count(u["output_tokens"])
+			if completion == 0 {
+				completion = count(u["completion_tokens"])
+			}
+			cached := extractOpenAICacheRead(u)
+			cacheWrite := extractOpenAICacheWrite(u)
+			input := prompt - cached
+			if input < 0 {
+				input = 0
+			}
+			parsed := TestTokens{Input: input, Output: completion, CacheRead: cached, CacheWrite: cacheWrite}
+			if !parsed.empty() {
+				answer.Tokens = parsed
+			}
 		}
 		if text.Len() == 0 {
 			for _, item := range list(response["output"]) {
-				for _, part := range list(object(item)["content"]) {
+				itemObj := object(item)
+				if itemObj["type"] == "reasoning" {
+					answer.HasReasoning = true
+				}
+				for _, part := range list(itemObj["content"]) {
 					if block := object(part); block["type"] == "output_text" {
 						text.WriteString(field(block, "text"))
 					}
@@ -388,6 +573,10 @@ func readResponses(event map[string]any, text *strings.Builder, answer *probeAns
 		answer.ResponseModel = field(object(event["response"]), "model")
 	case "response.output_text.delta":
 		text.WriteString(field(event, "delta"))
+	case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
+		if strings.TrimSpace(field(event, "delta")) != "" {
+			answer.HasReasoning = true
+		}
 	case "response.completed", "response.incomplete":
 		finish(object(event["response"]))
 	case "response.failed":
@@ -398,16 +587,107 @@ func readResponses(event map[string]any, text *strings.Builder, answer *probeAns
 	}
 }
 
+func extractOpenAICacheRead(u map[string]any) int64 {
+	if v := count(object(u["prompt_tokens_details"])["cached_tokens"]); v > 0 {
+		return v
+	}
+	if v := count(object(u["input_tokens_details"])["cached_tokens"]); v > 0 {
+		return v
+	}
+	for _, key := range []string{"prompt_cache_hit_tokens", "cache_read_input_tokens", "cache_read_tokens", "cached_tokens"} {
+		if v := count(u[key]); v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func extractOpenAICacheWrite(u map[string]any) int64 {
+	for _, detailsKey := range []string{"prompt_tokens_details", "input_tokens_details"} {
+		details := object(u[detailsKey])
+		if v := count(details["cache_write_tokens"]); v > 0 {
+			return v
+		}
+		if v := count(details["cache_creation_tokens"]); v > 0 {
+			return v
+		}
+	}
+	for _, key := range []string{"cache_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens", "cache_creation_tokens"} {
+		if v := count(u[key]); v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
 func readChat(event map[string]any, text *strings.Builder, answer *probeAnswer) {
 	answer.ResponseModel = firstNonEmpty(field(event, "model"), answer.ResponseModel)
 	if u := object(event["usage"]); u != nil {
-		cached := count(object(u["prompt_tokens_details"])["cached_tokens"])
-		answer.Tokens = TestTokens{Input: count(u["prompt_tokens"]) - cached, Output: count(u["completion_tokens"]), CacheRead: cached}
+		prompt := count(u["prompt_tokens"])
+		if prompt == 0 {
+			prompt = count(u["input_tokens"])
+		}
+		completion := count(u["completion_tokens"])
+		if completion == 0 {
+			completion = count(u["output_tokens"])
+		}
+		cached := extractOpenAICacheRead(u)
+		cacheWrite := extractOpenAICacheWrite(u)
+		input := prompt - cached
+		if input < 0 {
+			input = 0
+		}
+		parsed := TestTokens{Input: input, Output: completion, CacheRead: cached, CacheWrite: cacheWrite}
+		if !parsed.empty() {
+			answer.Tokens = parsed
+		}
 	}
 	for _, item := range list(event["choices"]) {
 		choice := object(item)
-		text.WriteString(field(object(choice["delta"]), "content"))
-		text.WriteString(field(object(choice["message"]), "content"))
+		delta := object(choice["delta"])
+		msg := object(choice["message"])
+		text.WriteString(field(delta, "content"))
+		text.WriteString(field(msg, "content"))
+		if strings.TrimSpace(field(delta, "reasoning_content")) != "" ||
+			strings.TrimSpace(field(delta, "reasoning")) != "" ||
+			strings.TrimSpace(field(msg, "reasoning_content")) != "" ||
+			strings.TrimSpace(field(msg, "reasoning")) != "" {
+			answer.HasReasoning = true
+		}
+	}
+	if message := field(object(event["error"]), "message"); message != "" {
+		answer.Error = message
+	}
+}
+
+func readGemini(event map[string]any, text *strings.Builder, answer *probeAnswer) {
+	if inner := object(event["response"]); inner != nil {
+		event = inner
+	}
+	answer.ResponseModel = firstNonEmpty(field(event, "modelVersion"), field(event, "model"), answer.ResponseModel)
+	if u := object(event["usageMetadata"]); u != nil {
+		prompt := count(u["promptTokenCount"])
+		cand := count(u["candidatesTokenCount"])
+		cached := count(u["cachedContentTokenCount"])
+		thoughts := count(u["thoughtsTokenCount"])
+		input := prompt - cached
+		if input < 0 {
+			input = 0
+		}
+		answer.Tokens = TestTokens{Input: input, Output: cand + thoughts, CacheRead: cached}
+	}
+	for _, item := range list(event["candidates"]) {
+		content := object(object(item)["content"])
+		for _, rawPart := range list(content["parts"]) {
+			part := object(rawPart)
+			if thought, _ := part["thought"].(bool); thought {
+				if strings.TrimSpace(field(part, "text")) != "" {
+					answer.HasReasoning = true
+				}
+				continue
+			}
+			text.WriteString(field(part, "text"))
+		}
 	}
 	if message := field(object(event["error"]), "message"); message != "" {
 		answer.Error = message
@@ -471,10 +751,32 @@ func listModels(ctx context.Context, doer Doer, base, key string) ([]string, err
 	return out, nil
 }
 
-func claudeUserID() string {
-	buf := make([]byte, 16)
-	_, _ = rand.Read(buf)
-	return "user_" + hex.EncodeToString(buf[:8]) + "_account__session_" + hex.EncodeToString(buf[8:])
+// claudeUserID formats metadata.user_id in the JSON wire shape Claude Code
+// 2.1.78+ sends: a 64-hex device_id and a UUID v4 session_id. A relay group
+// restricted to Claude Code clients rejects requests whose metadata.user_id
+// cannot be parsed in this format. A multi-turn conversation keeps one device
+// and session across its turns so sticky-session relays stay on one backend
+// account; a lone question generates fresh identifiers.
+func claudeUserID(conversation string) string {
+	seed := make([]byte, 32)
+	if conversation == "" {
+		_, _ = rand.Read(seed)
+	} else {
+		sum := sha256.Sum256([]byte("relay-probe:" + conversation))
+		seed = sum[:]
+	}
+	id := sha256.Sum256(seed)
+	id[6] = id[6]&0x0f | 0x40
+	id[8] = id[8]&0x3f | 0x80
+	raw, _ := json.Marshal(struct {
+		DeviceID    string `json:"device_id"`
+		AccountUUID string `json:"account_uuid"`
+		SessionID   string `json:"session_id"`
+	}{
+		DeviceID:  hex.EncodeToString(seed),
+		SessionID: fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16]),
+	})
+	return string(raw)
 }
 
 func excerpt(text string) string {

@@ -6,7 +6,7 @@ package claude
 // APIKeyBetaHeader is the anthropic-beta header Claude Code sends with an API key.
 const APIKeyBetaHeader = "claude-code-20250219,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14"
 
-// DefaultHeaders are the headers Claude Code sends.
+// DefaultHeaders are the wire-protocol headers Claude Code sends.
 func DefaultHeaders() map[string]string {
 	return map[string]string{
 		"Anthropic-Dangerous-Direct-Browser-Access": "true",

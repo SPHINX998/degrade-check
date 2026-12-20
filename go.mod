@@ -1,6 +1,6 @@
 module github.com/SPHINX998/degrade-check
 
-go 1.27.3
+go 1.27.5
 
 require (
 	fyne.io/systray v1.12.2

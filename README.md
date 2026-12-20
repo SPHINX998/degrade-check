@@ -1,5 +1,7 @@
 # 降智检测工具
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 读取你电脑上 Codex、Claude、CC Switch 的配置，用你自己的 Key 或官方登录一键测试：模型有没有被降智或替换，这次测试花了多少。
 
 由 [PinAI](https://app.pinaic.com) 发布，程序里有标注“推广”的 PinAI 链接。推广不参与任何判定。
@@ -58,4 +60,8 @@ Key 不写入本机文件。测试历史和设置加密保存：Windows 用系�
 
 ## 许可证
 
-LGPL-3.0，请求和判定规则来自 [Sub2API](https://github.com/Wei-Shaw/sub2api) 的二次开发。
+本仓库原创代码采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（SPDX：`LicenseRef-MITNC-1.0`），对除 Anthropic, PBC 及其关联方以外的所有人按 MIT 风格条款开放使用、修改和分发。
+
+第三方文件保留其原始开源许可证，不适用 MITNC-1.0 重许可：
+
+- `internal/pkg/openai/instructions.txt` 取自 [OpenAI Codex](https://github.com/openai/codex)（`codex-rs/core/gpt_5_codex_prompt.md`），按 Apache-2.0 许可，详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
